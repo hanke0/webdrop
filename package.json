@@ -1,19 +1,28 @@
 {
   "name": "webdrop",
   "private": true,
-  "version": "0.5.3",
+  "version": "0.6.0",
   "type": "module",
   "workspaces": [
-    "web",
-    "server"
+    "frontend"
   ],
   "scripts": {
-    "dev": "npm run -w @webdrop/web dev",
-    "build": "npm run build --workspaces --if-present",
-    "lint": "eslint web server eslint.config.ts --max-warnings 0",
-    "test": "npm run test -w @webdrop/web",
-    "fmt": "npm run lint -- --fix",
-    "server-dev": "npm run dev --workspace=@webdrop/server"
+    "dev": "./scripts/dev.sh",
+    "dev:frontend": "npm run dev -w @webdrop/frontend",
+    "dev:backend": "cargo run -p webdrop",
+    "build": "npm run build:bundle",
+    "build:frontend": "npm run build -w @webdrop/frontend",
+    "build:backend": "cargo build --release -p webdrop",
+    "build:bundle": "npm run build:frontend && cargo build --release -p webdrop --features embed-frontend",
+    "typecheck": "npm run typecheck -w @webdrop/frontend",
+    "lint": "npm run lint:frontend && npm run lint:backend",
+    "lint:frontend": "eslint frontend eslint.config.ts --max-warnings 0",
+    "lint:backend": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings",
+    "fmt": "eslint frontend eslint.config.ts --fix && cargo fmt --all",
+    "test": "npm run test:frontend && npm run test:backend",
+    "test:frontend": "npm run test -w @webdrop/frontend",
+    "test:backend": "cargo test --workspace",
+    "release": "./scripts/release.sh"
   },
   "devDependencies": {
     "@stylistic/eslint-plugin": "^5.10.0",

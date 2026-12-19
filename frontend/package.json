@@ -1,12 +1,14 @@
 {
-  "name": "@webdrop/web",
+  "name": "@webdrop/frontend",
   "private": true,
-  "version": "0.5.3",
+  "version": "0.6.0",
   "type": "module",
   "scripts": {
-    "dev": "tsc && vite dev",
-    "build": "tsc && vite build",
-    "test": "vitest run"
+    "dev": "vite",
+    "build": "tsc --noEmit -p tsconfig.json && vite build",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "preview": "vite preview"
   },
   "dependencies": {
     "i18next": "^26.3.0",

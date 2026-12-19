@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
+# Build a single self-contained binary (frontend embedded) into ./release.
 
 set -Eeo pipefail
 
 cd "$(dirname "$0")/.."
-pwd
-
-rm -rf release
-mkdir release
 
 npm ci
-NODE_ENV=production npm run build
+npm run build:bundle
 
-cp -r web/dist release/
-cp server/webdrop-server.cjs release/
-cp .env.example release/.env.example
-chmod +x release/webdrop-server.cjs
-tar -czf webdrop.tar.gz -C release .
+target="$(rustc -vV | sed -n 's/^host: //p')"
+rm -rf release
+mkdir release
+cp target/release/webdrop "release/webdrop-${target}"
+cp .env.example release/
+./release/"webdrop-${target}" --version
+tar -czf "webdrop-${target}.tar.gz" -C release .

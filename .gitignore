@@ -1,31 +1,28 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Node
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+
 # Logs
 logs
 *.log
 npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
-lerna-debug.log*
 
-node_modules
-dist
-dist-ssr
+# Env
+.env
 *.local
 
-# Editor directories and files
+# Release artifacts
+/release/
+*.tar.*
+
+# Editor / OS
 .vscode/*
 !.vscode/extensions.json
 .idea
 .DS_Store
-*.suo
-*.ntvs*
-*.njsproj
-*.sln
 *.sw?
-/server.js
-/server.cjs
-/server/server.js
-/server/webdrop-server.cjs
-/release
-*.tar.*
-*.tsbuildinfo
