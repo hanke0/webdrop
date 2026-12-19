@@ -1,13 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'react-hot-toast'
 import { useTranslation } from 'react-i18next'
 import fileDownload from 'js-file-download'
 import { Card } from './components/card'
 import { ErrorPage } from './components/error-page'
-import {
-  FileReceiveDialog,
-  IncomingFileOffer,
-} from './components/file-receive-dialog'
+import { ReceiveDialog } from './components/file-receive-dialog'
+import i18n from './i18n'
 import { Fresh } from './components/fresh'
 import { LanguageSwitch } from './components/language-switch'
 import { List } from './components/list'
@@ -21,20 +19,10 @@ import {
 import { UserHead } from './components/user-head'
 import { UserText } from './components/user-text'
 import { usePeer } from './hooks/usePeer'
-import { useUsers } from './hooks/useUsers'
-import {
-  LazyConnection,
-  LazyConnectionImpl,
-  PeerLink,
-  RoomSession,
-} from './lib/webrtc'
+import { ConsentDenied, newId, type Invitation, type PeerLinkCallback } from './lib/webrtc'
 import { getUserShowName } from './lib/room'
 
-function lazyFromPeer(conn: PeerLink): LazyConnection {
-  return new LazyConnectionImpl(conn.id, () => conn)
-}
-
-const generateListItem = ({ id }: LazyConnection) => {
+const generateListItem = (id: string) => {
   const name = getUserShowName(id)
   return (
     <div className="wd-peer-tile cursor-pointer flex flex-col items-center gap-2 rounded-2xl p-3 w-[5.75rem] h-[9.30rem]">
@@ -46,320 +34,106 @@ const generateListItem = ({ id }: LazyConnection) => {
   )
 }
 
-const sendFile = async (conn: PeerLink, file: File) => {
-  await conn.ready()
-  await conn.sendFileWithConsent(file)
-}
-
 export default function Home() {
   const { t } = useTranslation()
-  const { users, addUser, removeUser, resetRoomUsers } = useUsers()
-  const [incomingFile, setIncomingFile] = useState<IncomingFileOffer | null>(
-    null
-  )
+  const [invitations, setInvitations] = useState<Invitation[]>([])
   const [peerUi, setPeerUi] = useState<PeerDialogState>(null)
+  const activeDialog = useRef(peerUi)
+  useEffect(() => {
+    activeDialog.current = peerUi
+  }, [peerUi])
   const [chatLines, setChatLines] = useState<Record<string, ChatLine[]>>({})
   const [listRefreshBusy, setListRefreshBusy] = useState(false)
 
-  const incomingFileRef = useRef(incomingFile)
-  useEffect(() => {
-    incomingFileRef.current = incomingFile
-  }, [incomingFile])
-
-  const peerUiRef = useRef(peerUi)
-  useEffect(() => {
-    peerUiRef.current = peerUi
-  }, [peerUi])
-
-  const fileOfferRef = useRef<
-    | ((
-        conn: PeerLink,
-        meta: { transferId: string; name: string; size: number },
-        respond: (accepted: boolean) => void
-      ) => void)
-    | undefined
-  >(undefined)
-
-  const handleFileOffer = useCallback(
-    (
-      conn: PeerLink,
-      meta: { transferId: string; name: string; size: number },
-      respond: (accepted: boolean) => void
-    ) => {
-      setIncomingFile((prev) => {
-        if (prev) {
-          toast.error(t('toast.fileAwaitingConfirm'))
-          respond(false)
-          return prev
-        }
-        return {
-          transferId: meta.transferId,
-          uid: conn.id,
-          name: meta.name,
-          size: meta.size,
-          respond,
-        }
-      })
+  const handlers = useMemo<PeerLinkCallback>(() => ({
+    invite(offer) {
+      setInvitations((list) => [...list, offer])
+      offer.signal.addEventListener('abort', () => {
+        setInvitations((list) => list.filter((item) => item !== offer))
+      }, { once: true })
     },
-    [t]
-  )
+    chatMessage(peerId, text) {
+      const line = { id: newId(), self: false, text }
+      setChatLines((prev) => ({ ...prev, [peerId]: [...(prev[peerId] ?? []), line] }))
+      const current = activeDialog.current
+      if (current && (current.kind !== 'chat' || current.peerId !== peerId)) {
+        toast(i18n.t('toast.chatReceived', {
+          name: getUserShowName(peerId),
+          preview: text.length > 60 ? `${text.slice(0, 60)}…` : text,
+        }))
+      }
+      setPeerUi((current) => current ?? { kind: 'chat', peerId })
+    },
+    fileReceived(name, blob) {
+      fileDownload(blob, name)
+      toast.success(i18n.t('toast.fileReceived', { name }))
+    },
+    fileOverflow() {
+      toast.error(i18n.t('toast.fileOverflow'))
+    },
+  }), [])
+  const { peer, users, retrying, error } = usePeer(handlers)
+  useEffect(() => {
+    setListRefreshBusy(false)
+  }, [users, retrying])
+  useEffect(() => {
+    if (!listRefreshBusy) return
+    const timer = setTimeout(() => setListRefreshBusy(false), 5000)
+    return () => clearTimeout(timer)
+  }, [listRefreshBusy])
 
-  const appendChatLine = useCallback(
-    (
-      peerId: string,
-      self: boolean,
-      text: string,
-      extras?: { id?: string; pending?: boolean }
-    ) => {
+  if (error) return <ErrorPage err={error} />
+  if (!peer) return <LoadingPage retrying={retrying} />
+
+  const sendChat = (peerId: string, text: string, id = newId()) => {
+    const update = (status: ChatLine['status']) => {
       setChatLines((prev) => {
-        const row: ChatLine = {
-          id: extras?.id ?? crypto.randomUUID(),
-          self,
-          text,
-          pending: extras?.pending,
-        }
-        const list = prev[peerId] ?? []
-        return { ...prev, [peerId]: [...list, row] }
+        const lines = prev[peerId] ?? []
+        const line = { id, self: true, text, status }
+        const next = lines.some((item) => item.id === id)
+          ? lines.map((item) => item.id === id ? line : item)
+          : [...lines, line]
+        return { ...prev, [peerId]: next }
       })
-    },
-    []
-  )
-
-  const failChatLine = useCallback((peerId: string, messageId: string) => {
-    setChatLines((prev) => {
-      const list = prev[peerId]
-      if (!list) return prev
-      const idx = list.findIndex((l) => l.id === messageId)
-      if (idx < 0) return prev
-      const next = list.slice()
-      next[idx] = { ...next[idx], pending: false, failed: true }
-      return { ...prev, [peerId]: next }
-    })
-  }, [])
-
-  const ackChatLine = useCallback((peerId: string, messageId: string) => {
-    setChatLines((prev) => {
-      const list = prev[peerId]
-      if (!list) {
-        return prev
-      }
-      const idx = list.findIndex((l) => l.id === messageId && l.pending)
-      if (idx < 0) {
-        return prev
-      }
-      const next = list.slice()
-      next[idx] = { ...next[idx], pending: false }
-      return { ...prev, [peerId]: next }
-    })
-  }, [])
-
-  const chatMessageRef = useRef<
-    | ((conn: PeerLink, msg: { name: string; payload: string }) => void)
-    | undefined
-  >(undefined)
-  const chatAckRef = useRef<
-    ((conn: PeerLink, messageId: string) => void) | undefined
-  >(undefined)
-
-  const handleChatAck = useCallback(
-    (conn: PeerLink, messageId: string) => {
-      ackChatLine(conn.id, messageId)
-    },
-    [ackChatLine]
-  )
-
-  const handleChatMessage = useCallback(
-    (conn: PeerLink, msg: { name: string; payload: string }) => {
-      appendChatLine(conn.id, false, msg.payload)
-      const current = peerUiRef.current
-      if (current?.kind === 'chat' && current.peerId === conn.id) {
-        return
-      }
-      if (current === null && incomingFileRef.current === null) {
-        setPeerUi({ kind: 'chat', conn, lazy: lazyFromPeer(conn), peerId: conn.id })
-        return
-      }
-      toast(
-        t('toast.chatReceived', {
-          name: msg.name,
-          preview: msg.payload.length > 60
-            ? `${msg.payload.slice(0, 60)}…`
-            : msg.payload,
-        }),
-        { icon: '💬', duration: 5000 }
-      )
-    },
-    [appendChatLine, t]
-  )
-
-  useEffect(() => {
-    fileOfferRef.current = handleFileOffer
-    chatMessageRef.current = handleChatMessage
-    chatAckRef.current = handleChatAck
-  }, [handleFileOffer, handleChatMessage, handleChatAck])
-
-  const peer = usePeer(
-    addUser,
-    removeUser,
-    fileOfferRef,
-    chatMessageRef,
-    chatAckRef
-  )
-
-  const outboundHandlers = useMemo(
-    () => ({
-      open: (conn: PeerLink) => addUser(lazyFromPeer(conn)),
-      close: (conn: PeerLink) => removeUser(lazyFromPeer(conn)),
-      error: (conn: PeerLink, err: Error) => {
-        toast.error(
-          t('toast.connectionFailed', { id: conn.id, message: err.message })
-        )
-        removeUser(lazyFromPeer(conn))
-      },
-      fileReceived: (_conn: PeerLink, name: string, blob: Blob) => {
-        toast(t('toast.fileReceived', { name }), { icon: '📁' })
-        fileDownload(blob, name)
-      },
-      fileOverflow: () => {
-        toast.error(t('toast.fileOverflow'))
-      },
-      get fileOffer() {
-        return fileOfferRef.current
-      },
-      get chatMessage() {
-        return chatMessageRef.current
-      },
-      get chatAck() {
-        return chatAckRef.current
-      },
-    }),
-    [addUser, removeUser, t]
-  )
-
-  const syncRoomUsers = useCallback(
-    (session: RoomSession, peerIds: string[]) => {
-      const pending = peerIds
-        .filter((id) => id !== session.id)
-        .map((id) => {
-          const builder = (p: RoomSession) =>
-            p.connect(id, outboundHandlers)
-          return new LazyConnectionImpl(id, builder)
-        })
-      resetRoomUsers(pending)
-    },
-    [outboundHandlers, resetRoomUsers]
-  )
-
-  useEffect(() => {
-    if (!peer || peer.err) {
-      return
     }
-    const unsubscribe = peer.onPeers((list) => {
-      syncRoomUsers(peer, list)
-      setListRefreshBusy(false)
-    })
-    return unsubscribe
-  }, [peer, syncRoomUsers])
-
-  const handleRefreshRoomUsers = useCallback(() => {
-    if (!peer || peer.err) {
-      return
-    }
-    setListRefreshBusy(true)
-    peer.refreshPeers()
-  }, [peer])
-
-  const handleSendFileToPeer = useCallback(
-    async (conn: PeerLink, file: File) => {
-      const name = getUserShowName(conn.id)
-      toast.promise(sendFile(conn, file), {
-        loading: t('toast.sendFileLoading', { name, fileName: file.name }),
-        success: t('toast.sendFileSuccess', { name, fileName: file.name }),
-        error: (err) => t('toast.sendFileError', { message: String(err) }),
-      })
-    },
-    [t]
-  )
-
-  const handleOpenChat = useCallback(
-    (lazy: LazyConnection) => {
-      if (!peer) {
-        return
+    update('pending')
+    peer.sendChat(peerId, text, id, (retry) => update(retry ? 'retrying' : 'pending')).then(
+      () => update('sent'),
+      (err) => {
+        update('failed')
+        if (err instanceof ConsentDenied) toast.error(t('toast.chatRejectedOrTimeout'))
       }
-      let conn = lazy.getReal(peer)
-      if (conn.closed) {
-        conn = peer.connect(conn.id, outboundHandlers)
-      }
-      setPeerUi({ kind: 'chat', conn, lazy, peerId: conn.id })
-    },
-    [peer, outboundHandlers]
-  )
-
-  const handlePeerDialogClose = useCallback(() => {
-    setPeerUi(null)
-  }, [])
-
-  const handleSendChat = useCallback(
-    (conn: PeerLink, text: string) => {
-      const messageId = conn.sendChatText(text, (id) => failChatLine(conn.id, id))
-      if (!messageId) {
-        return
-      }
-      appendChatLine(conn.id, true, text, { id: messageId, pending: true })
-    },
-    [appendChatLine, failChatLine]
-  )
-
-  const handleRetryChat = useCallback(
-    (conn: PeerLink, lazy: LazyConnection, line: ChatLine) => {
-      setChatLines((prev) => {
-        const list = prev[conn.id]
-        if (!list) return prev
-        return { ...prev, [conn.id]: list.filter((l) => l.id !== line.id) }
-      })
-      if (!peer) return
-      const current = lazy.getReal(peer)
-      if (current.closed) {
-        const newConn = peer.connect(current.id, outboundHandlers)
-        setPeerUi((prev) =>
-          prev?.kind === 'chat' && prev.peerId === conn.id
-            ? { kind: 'chat', conn: newConn, lazy, peerId: newConn.id }
-            : prev
-        )
-      }
-    },
-    [peer, outboundHandlers]
-  )
-
-  if (!peer) {
-    return <LoadingPage />
+    )
   }
-  if (peer.err) {
-    return <ErrorPage err={peer.err.message} />
+
+  const sendFile = async (peerId: string, file: File) => {
+    const info = { name: getUserShowName(peerId), fileName: file.name }
+    const id = toast.loading(t('toast.sendFileLoading', info))
+    try {
+      await peer.sendFile(peerId, file, (retry) => {
+        toast.loading(retry ? t('peer.retrying') : t('toast.sendFileLoading', info), { id })
+      })
+      toast.success(t('toast.sendFileSuccess', info), { id })
+      setPeerUi((current) => current === peerUi ? null : current)
+    } catch (err) {
+      toast.error(t(err instanceof ConsentDenied ? 'toast.fileDeclined' : 'toast.transferFailed'), { id })
+    }
   }
 
   return (
     <>
-      <FileReceiveDialog
-        key={incomingFile?.transferId ?? 'closed'}
-        open={() => !!incomingFile}
-        offer={incomingFile}
-        onClose={() => setIncomingFile(null)}
-      />
       <PeerDialog
+        key={peerUi?.peerId}
         state={peerUi}
-        peer={peer}
-        lines={
-          peerUi?.kind === 'chat' ? chatLines[peerUi.peerId] ?? [] : []
-        }
-        open={() => !!peerUi}
-        onClose={handlePeerDialogClose}
+        blocked={!!invitations.length}
+        lines={peerUi?.kind === 'chat' ? chatLines[peerUi.peerId] ?? [] : []}
+        open={!!peerUi}
+        onClose={() => setPeerUi(null)}
         onStateChange={setPeerUi}
-        onSendFile={handleSendFileToPeer}
-        onOpenChat={handleOpenChat}
-        onSendChat={handleSendChat}
-        onRetryChat={handleRetryChat}
+        onSendFile={sendFile}
+        onSendChat={sendChat}
       />
+      {invitations[0] && <ReceiveDialog offer={invitations[0]} />}
       <Main>
         <div className="wd-stagger flex w-full flex-col gap-4">
           <header className="text-center space-y-1 px-1">
@@ -373,6 +147,7 @@ export default function Home() {
 
           <Card>
             <UserText uid={peer.id} />
+            {retrying && <p role="status" className="text-sm text-[var(--wd-muted)]">{t('peer.retrying')}</p>}
           </Card>
 
           <Card className="flex flex-col gap-5">
@@ -393,9 +168,12 @@ export default function Home() {
               <button
                 type="button"
                 aria-label={t('app.refreshListAria')}
-                disabled={listRefreshBusy}
+                disabled={listRefreshBusy || retrying}
                 className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--wd-border)] bg-[var(--wd-surface)] text-[var(--wd-accent)] hover:bg-[var(--wd-surface-hover)] transition-all duration-200 active:scale-95 disabled:opacity-50"
-                onClick={handleRefreshRoomUsers}
+                onClick={() => {
+                  setListRefreshBusy(true)
+                  peer.refreshPeers()
+                }}
               >
                 <Fresh
                   width={18}
@@ -419,9 +197,9 @@ export default function Home() {
                   className="flex flex-row flex-wrap justify-center gap-3 py-1"
                   items={users}
                   itemClassName="list-none"
-                  getKey={(item) => item.id}
+                  getKey={(item) => item}
                   selectCallback={(item) =>
-                    setPeerUi({ kind: 'menu', lazy: item })
+                    setPeerUi({ kind: 'menu', peerId: item })
                   }
                   genContent={generateListItem}
                 />

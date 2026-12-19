@@ -1,19 +1,11 @@
-import type { PeerLinkCallback } from './peer-link'
-import type { SignalBody } from './types'
+import type { FileOfferMeta, FileSink, SignalBody } from './types'
 
-/** Narrow surface `PeerLink` needs from `RoomSession`. */
 export interface SessionRuntime {
   readonly id: string
   sendSignal(to: string, body: SignalBody): void
-  acceptIncomingOffer(
-    remotePeerId: string,
-    sdp: RTCSessionDescriptionInit,
-    callback: PeerLinkCallback
-  ): Promise<void>
-  registerSignalHandler(
-    remotePeerId: string,
-    fn: (body: SignalBody) => void
-  ): void
-  unregisterSignalHandler(remotePeerId: string): void
-  trackPc(pc: RTCPeerConnection): void
+  forget(link: import('./peer-link').PeerLink): void
+  received(peer: string, key: string): boolean
+  remember(peer: string, key: string): void
+  pauseFile(peer: string, sink: FileSink): void
+  takeFile(peer: string, meta: FileOfferMeta): FileSink | undefined
 }

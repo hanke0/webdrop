@@ -152,6 +152,22 @@ describe('SignalLink', () => {
     expect(onClose).toHaveBeenCalledTimes(1)
   })
 
+  it('detects a half-open socket but keeps a responsive one alive', async () => {
+    vi.useFakeTimers()
+    const opening = SignalLink.open({ user: 'happy-cat', room: 'ABC123' })
+    const ws = FakeWebSocket.instances[0]
+    ws.emitMessage({ type: 'welcome', room: 'ABC123', peerId: 'ABC123-happy-cat', peers: [] })
+    const link = await opening
+    const closed = vi.fn()
+    link.on('close', closed)
+    await vi.advanceTimersByTimeAsync(10_000)
+    ws.emitMessage({ type: 'pong' })
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(closed).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(closed).toHaveBeenCalledTimes(1)
+  })
+
   it('sends periodic ping messages after opening', async () => {
     vi.useFakeTimers()
 

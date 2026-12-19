@@ -1,7 +1,7 @@
-import { Dialog, OpenState } from './dialog'
+import { Dialog } from './dialog'
 import { Button } from './button'
 import { getUserShowName } from '../lib/room'
-import { useEffect, useRef } from 'react'
+import type { Invitation } from '../lib/webrtc'
 import { useTranslation } from 'react-i18next'
 
 function formatBytes(n: number): string {
@@ -13,68 +13,36 @@ function formatBytes(n: number): string {
   return `${(mb / 1024).toFixed(1)} GB`
 }
 
-export type IncomingFileOffer = {
-  transferId: string
-  uid: string
-  name: string
-  size: number
-  respond: (accepted: boolean) => void
-}
-
-export type FileReceiveDialogProps = {
-  offer: IncomingFileOffer | null
-  onClose: () => void
-  open: OpenState
-}
-
-export function FileReceiveDialog(props: FileReceiveDialogProps) {
+export function ReceiveDialog({ offer }: { offer: Invitation }) {
   const { t } = useTranslation()
-  const offer = props.offer
-  const from = offer ? getUserShowName(offer.uid) : ''
-  const doneRef = useRef(false)
-
-  useEffect(() => {
-    doneRef.current = false
-  }, [offer?.transferId])
-
-  const finish = (accepted: boolean) => {
-    if (doneRef.current || !offer) {
-      return
-    }
-    doneRef.current = true
-    offer.respond(accepted)
-    props.onClose()
-  }
-
+  const section = offer.file ? 'fileRecv' : 'chatInv'
   return (
-    <Dialog open={props.open} dismissible={false}>
+    <Dialog dismissible={false}>
       <h3 className="text-lg font-semibold text-[var(--wd-text)]">
-        {t('fileRecv.title')}
+        {t(`${section}.title`)}
       </h3>
-      {offer && (
-        <>
-          <p className="text-sm text-[var(--wd-muted)] py-2">
-            {t('fileRecv.from', { name: from })}
-          </p>
-          <p className="text-[var(--wd-text)] py-2 break-all text-left">
-            <span className="text-[var(--wd-accent)] font-medium">
-              {offer.name}
-            </span>
-            <span className="text-[var(--wd-muted)] text-sm block mt-2">
-              {formatBytes(offer.size)}
-            </span>
-          </p>
-          <p className="text-xs text-[var(--wd-muted)] py-2 leading-relaxed">
-            {t('fileRecv.hint')}
-          </p>
-        </>
+      <p className="text-sm text-[var(--wd-muted)] py-2">
+        {t(`${section}.from`, { name: getUserShowName(offer.peerId) })}
+      </p>
+      {offer.file && (
+        <p className="text-[var(--wd-text)] py-2 break-all text-left">
+          <span className="text-[var(--wd-accent)] font-medium">
+            {offer.file.name}
+          </span>
+          <span className="text-[var(--wd-muted)] text-sm block mt-2">
+            {formatBytes(offer.file.size)}
+          </span>
+        </p>
       )}
+      <p className="text-sm text-[var(--wd-muted)] py-2 leading-relaxed">
+        {t(`${section}.hint`)}
+      </p>
       <div className="flex flex-col gap-2 pt-3">
-        <Button variant="primary" className="w-full" handleClick={() => finish(true)}>
-          {t('fileRecv.accept')}
+        <Button variant="primary" className="w-full" handleClick={() => offer.respond(true)}>
+          {t(`${section}.accept`)}
         </Button>
-        <Button variant="ghost" className="w-full" handleClick={() => finish(false)}>
-          {t('fileRecv.decline')}
+        <Button variant="ghost" className="w-full" handleClick={() => offer.respond(false)}>
+          {t(`${section}.decline`)}
         </Button>
       </div>
     </Dialog>

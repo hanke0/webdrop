@@ -2,54 +2,39 @@ import { Dialog, OpenState } from './dialog'
 import { Upload } from './upload'
 import { Button } from './button'
 import { getUserShowName } from '../lib/room'
-import type { LazyConnection } from '../lib/webrtc'
-import type { PeerLink } from '../lib/webrtc'
-import type { RoomSession } from '../lib/webrtc'
 import { useEffect, useRef, useState } from 'react'
 import toast from 'react-hot-toast'
 import { useTranslation } from 'react-i18next'
 
-export type PeerDialogState =
-  | null
-  | { kind: 'menu'; lazy: LazyConnection }
-  | { kind: 'file'; lazy: LazyConnection }
-  | { kind: 'chat'; conn: PeerLink; lazy: LazyConnection; peerId: string }
+export type PeerDialogState = null | { kind: 'menu' | 'file' | 'chat'; peerId: string }
 
 export type ChatLine = {
   id: string
   self: boolean
   text: string
-  /** Outbound only: set while waiting for the receiver's `chat.ack`. */
-  pending?: boolean
-  /** Outbound only: set when the send failed (e.g. channel dropped mid-send). */
-  failed?: boolean
+  status?: 'pending' | 'retrying' | 'sent' | 'failed'
 }
 
 export type PeerDialogProps = {
   state: PeerDialogState
-  peer: RoomSession
+  blocked: boolean
   lines: ChatLine[]
   open: OpenState
   onClose: () => void
   onStateChange: (next: PeerDialogState) => void
-  onSendFile: (conn: PeerLink, file: File) => Promise<void>
-  onOpenChat: (lazy: LazyConnection) => void
-  onSendChat: (conn: PeerLink, text: string) => void
-  onRetryChat: (conn: PeerLink, lazy: LazyConnection, line: ChatLine) => void
+  onSendFile: (id: string, file: File) => Promise<void>
+  onSendChat: (id: string, text: string, messageId?: string) => void
 }
 
 export function PeerDialog(props: PeerDialogProps) {
   const { t } = useTranslation()
   const {
     state,
-    peer,
     lines,
     onClose,
     onStateChange,
     onSendFile,
-    onOpenChat,
     onSendChat,
-    onRetryChat,
   } = props
   const [file, setFile] = useState(null as File | null)
   const [sendingFile, setSendingFile] = useState(false)
@@ -60,20 +45,14 @@ export function PeerDialog(props: PeerDialogProps) {
     listEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [lines.length, state?.kind])
 
-  const uid = !state ? '' : state.kind === 'chat' ? state.peerId : state.lazy.id
-  const name = uid ? getUserShowName(uid) : ''
+  const name = state ? getUserShowName(state.peerId) : ''
+  const pending = lines.some((line) => line.status === 'pending' || line.status === 'retrying')
 
   const handleDialogClose = () => {
     setFile(null)
     setSendingFile(false)
     setDraft('')
     onClose()
-  }
-
-  const retryLine = (line: ChatLine) => {
-    if (state?.kind !== 'chat') return
-    onRetryChat(state.conn, state.lazy, line)
-    setDraft(line.text)
   }
 
   const submitChat = () => {
@@ -84,15 +63,8 @@ export function PeerDialog(props: PeerDialogProps) {
     if (!text) {
       return
     }
-    if (state.conn.closed) {
-      onOpenChat(state.lazy)
-      return
-    }
-    if (!state.conn.opened) {
-      toast.error(t('peer.waitConnection'))
-      return
-    }
-    onSendChat(state.conn, text)
+    if (pending) return
+    onSendChat(state.peerId, text)
     setDraft('')
   }
 
@@ -104,16 +76,12 @@ export function PeerDialog(props: PeerDialogProps) {
       toast.error(t('peer.pickFile'))
       return
     }
-    const conn = state.lazy.getReal(peer)
     setSendingFile(true)
     try {
-      await onSendFile(conn, file)
-      setFile(null)
-      handleDialogClose()
-    } catch (err) {
-      toast.error(t('peer.sendFailed', { message: String(err) }))
+      await onSendFile(state.peerId, file)
+    } finally {
+      setSendingFile(false)
     }
-    setSendingFile(false)
   }
 
   if (!state) {
@@ -121,7 +89,7 @@ export function PeerDialog(props: PeerDialogProps) {
   }
 
   return (
-    <Dialog open={props.open} onClose={handleDialogClose}>
+    <Dialog dismissible={!props.blocked} open={props.open} onClose={handleDialogClose}>
       {state.kind === 'menu' && (
         <>
           <h3 className="text-lg font-semibold text-[var(--wd-text)] pr-8">
@@ -135,7 +103,7 @@ export function PeerDialog(props: PeerDialogProps) {
               variant="primary"
               className="w-full"
               handleClick={() =>
-                onStateChange({ kind: 'file', lazy: state.lazy })
+                onStateChange({ kind: 'file', peerId: state.peerId })
               }
             >
               {t('peer.sendFile')}
@@ -143,7 +111,7 @@ export function PeerDialog(props: PeerDialogProps) {
             <Button
               variant="secondary"
               className="w-full"
-              handleClick={() => onOpenChat(state.lazy)}
+              handleClick={() => onStateChange({ kind: 'chat', peerId: state.peerId })}
             >
               {t('peer.textChat')}
             </Button>
@@ -170,6 +138,7 @@ export function PeerDialog(props: PeerDialogProps) {
             <Button
               variant="primary"
               className="w-full"
+              disabled={sendingFile}
               handleClick={handleSendFileClick}
               cancelContent={{ txt: t('peer.sending'), state: sendingFile }}
             >
@@ -179,7 +148,7 @@ export function PeerDialog(props: PeerDialogProps) {
               variant="ghost"
               className="w-full"
               handleClick={() =>
-                onStateChange({ kind: 'menu', lazy: state.lazy })
+                onStateChange({ kind: 'menu', peerId: state.peerId })
               }
             >
               {t('peer.back')}
@@ -193,9 +162,9 @@ export function PeerDialog(props: PeerDialogProps) {
           <h3 className="text-lg font-semibold text-[var(--wd-text)] pr-8">
             {t('peer.chatWith', { name })}
           </h3>
-          {!state.conn.opened && (
-            <p className="text-xs text-[var(--wd-muted)] mt-2 mb-1">
-              {t('peer.connecting')}
+          {pending && (
+            <p role="status" className="text-sm text-[var(--wd-muted)] mt-2">
+              {t(lines.some((line) => line.status === 'retrying') ? 'peer.retrying' : 'peer.waitDelivery')}
             </p>
           )}
           <div className="h-56 overflow-y-auto text-left border border-[var(--wd-border)] rounded-xl p-3 mb-3 bg-[var(--wd-input-bg)] mt-2">
@@ -220,18 +189,19 @@ export function PeerDialog(props: PeerDialogProps) {
                 >
                   {line.text}
                 </div>
-                {line.self && line.pending && (
+                {line.self && (line.status === 'pending' || line.status === 'retrying') && (
                   <span
                     className="inline-block h-3.5 w-3.5 rounded-full border-2 border-[var(--wd-border-strong)] border-t-[var(--wd-accent)] animate-spin shrink-0"
                     aria-label={t('peer.delivering')}
                     role="status"
                   />
                 )}
-                {line.self && line.failed && (
+                {line.self && line.status === 'failed' && (
                   <button
                     type="button"
                     className="inline-flex items-center justify-center h-4 w-4 rounded-full bg-red-500 text-white text-[9px] font-bold shrink-0 hover:bg-red-600 active:scale-95 transition-colors cursor-pointer"
-                    onClick={() => retryLine(line)}
+                    disabled={pending}
+                    onClick={() => onSendChat(state.peerId, line.text, line.id)}
                     aria-label={t('peer.sendError')}
                     title={t('peer.sendError')}
                   >
@@ -261,7 +231,7 @@ export function PeerDialog(props: PeerDialogProps) {
                 }
               }}
             />
-            <Button type="submit" variant="primary" className="sm:w-auto w-full shrink-0">
+            <Button disabled={pending || !draft.trim()} type="submit" variant="primary" className="sm:w-auto w-full shrink-0">
               {t('peer.sendMessage')}
             </Button>
           </form>

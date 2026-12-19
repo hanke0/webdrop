@@ -52,8 +52,9 @@ Client frames:
 
 **Data channels**
 
-- **`webdrop-ctrl`**: UTF-8 JSON (`session.ready`, `chat`, `file.offer` / `file.answer` / `file.done`).
-- **`webdrop-file`**: binary chunks only (after consent). No framing beyond browser message boundaries.
+- Each WebRTC offer has a fresh `attemptId`, echoed by the answer and ICE candidates. The server forwards it unchanged. Ignore stale attempts; on simultaneous offers the smaller peer ID keeps its outbound offer.
+- **`webdrop-ctrl`** (negotiated ID 0): UTF-8 JSON. Exchange `session.ready`, then `chat.offer` / `chat.answer` (requestId, no text) once per sending direction per connection before `chat` / `chat.ack`. Each `file.offer` requires its own `file.answer`. The receiver sends `file.done` after receiving exactly the declared bytes.
+- **`webdrop-file`** (negotiated ID 1): binary chunks only (after consent), one file at a time per direction. Retries reuse message/transfer IDs and request consent again on a new connection. `file.answer.offset` is the number of contiguous bytes already received, or zero to restart. Keep the last interrupted receive per peer in room memory for five minutes; resume only on matching transfer ID, name, size and MIME type. Declines and consent timeouts are final. Offsets never travel over WebSocket.
 
 ---
 

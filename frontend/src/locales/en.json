@@ -14,6 +14,8 @@
     "switch": "Language"
   },
   "toast": {
+    "fileDeclined": "File declined or request timed out.",
+    "transferFailed": "Delivery not confirmed. Please retry.",
     "chatPendingBlocksFile": "A chat request is already pending; cannot accept the file.",
     "fileAwaitingConfirm": "A file is already waiting for your confirmation.",
     "fileBlocksChat": "Handling a file transfer; cannot accept chat.",
@@ -28,6 +30,8 @@
     "fileOverflow": "Transfer aborted: received more bytes than declared"
   },
   "peer": {
+    "retrying": "Connection interrupted. Retrying…",
+    "waitDelivery": "Waiting for approval or delivery…",
     "pickFile": "Choose a file",
     "sendFailed": "Send failed: {{message}}",
     "with": "With {{name}}",

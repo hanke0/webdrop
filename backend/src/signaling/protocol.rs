@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// Opaque `offer` / `answer` / `ice` payload; the server only checks it is a JSON object.
+/// Opaque `offer` / `answer` / `ice` payload, including the browser's `attemptId`.
 pub type SignalBody = Map<String, Value>;
 
 #[derive(Debug, Deserialize)]
@@ -68,6 +68,21 @@ mod tests {
             serde_json::to_value(ServerFrame::Pong).unwrap(),
             json!({ "type": "pong" })
         );
+    }
+
+    #[test]
+    fn routing_preserves_the_negotiation_attempt() {
+        let body = json!({ "type": "ice", "attemptId": "dial-2", "candidate": {} });
+        let frame = json!({ "type": "signal", "to": "peer", "body": body });
+        let ClientFrame::Signal { body: payload, .. } = serde_json::from_value(frame).unwrap()
+        else {
+            panic!("expected signal");
+        };
+        let forwarded = ServerFrame::Signal {
+            from: "sender".into(),
+            body: payload,
+        };
+        assert_eq!(serde_json::to_value(forwarded).unwrap()["body"], body);
     }
 
     #[test]

@@ -1,107 +1,55 @@
-import { useSearchParams } from './useSearchParams'
-import { MutableRefObject, useEffect, useState } from 'react'
-import { toast } from 'react-hot-toast'
-import i18n from '../i18n'
-import fileDownload from 'js-file-download'
-import type {
-  LazyConnection,
-  PeerLink,
-  PeerLinkCallback,
-} from '../lib/webrtc'
-import { LazyConnectionImpl, RoomSession } from '../lib/webrtc'
+import { useEffect, useState } from 'react'
 import { resolveRoomOverride, resolveSessionUser } from '../lib/room'
+import { RoomSession, type PeerLinkCallback } from '../lib/webrtc'
+import { JoinRejected, SignalLink } from '../lib/webrtc/signaling-ws'
+import { useSearchParams } from './useSearchParams'
 
-export function usePeer(
-  addConnection: (conn: LazyConnection) => void,
-  removeConnection: (conn: LazyConnection) => void,
-  fileOfferRef: MutableRefObject<PeerLinkCallback['fileOffer'] | undefined>,
-  chatMessageRef: MutableRefObject<PeerLinkCallback['chatMessage'] | undefined>,
-  chatAckRef: MutableRefObject<PeerLinkCallback['chatAck'] | undefined>
-) {
+export function usePeer(callback: PeerLinkCallback) {
   const search = useSearchParams()
   const [peer, setPeer] = useState<RoomSession | null>(null)
-  const [retryToken, setRetryToken] = useState(0)
+  const [users, setUsers] = useState<string[]>([])
+  const [retrying, setRetrying] = useState(false)
+  const [error, setError] = useState('')
 
   useEffect(() => {
+    const user = resolveSessionUser(search)
+    let room = resolveRoomOverride(search)
+    let session: RoomSession | undefined
     let cancelled = false
-    let live: RoomSession | null = null
-    const wrap = (conn: PeerLink) =>
-      new LazyConnectionImpl(conn.id, () => conn)
-
-    const inboundHandlers: PeerLinkCallback = {
-      open: (conn) => addConnection(wrap(conn)),
-      error: (conn) => removeConnection(wrap(conn)),
-      close: (conn) => removeConnection(wrap(conn)),
-      fileReceived: (_conn, name, blob) => {
-        toast(i18n.t('toast.fileReceived', { name }), { icon: '📁' })
-        fileDownload(blob, name)
-      },
-      fileOverflow: () => {
-        toast.error(i18n.t('toast.fileOverflow'))
-      },
-      get fileOffer() {
-        return fileOfferRef.current
-      },
-      get chatMessage() {
-        return chatMessageRef.current
-      },
-      get chatAck() {
-        return chatAckRef.current
-      },
+    let failures = 0
+    let timer: ReturnType<typeof setTimeout>
+    const retry = () => {
+      setRetrying(true)
+      timer = setTimeout(connect, Math.min(500 * 2 ** failures++, 10_000))
     }
-
-    ;(async () => {
+    async function connect() {
       try {
-        const user = resolveSessionUser(search)
-        const room = resolveRoomOverride(search) ?? undefined
-        const instance = await RoomSession.create({ room, user }, inboundHandlers)
-        if (cancelled) {
-          instance.close()
+        const link = await SignalLink.open({ user, room })
+        if (cancelled) return link.close()
+        room = link.room
+        failures = 0
+        setRetrying(false)
+        if (session) session.attach(link)
+        else {
+          session = new RoomSession(link, callback, setUsers, retry)
+          setPeer(session)
+        }
+      } catch (err) {
+        if (cancelled) return
+        if (err instanceof JoinRejected && !session && failures >= 2) {
+          setError(err.message)
           return
         }
-        if (instance.err) {
-          toast.error(
-            i18n.t('hook.peerError', { message: instance.err.message })
-          )
-          setPeer(instance)
-          return
-        }
-        live = instance
-        instance.onDisconnect(() => {
-          if (!cancelled) {
-            setPeer(null)
-            setRetryToken((token) => token + 1)
-          }
-        })
-        instance.onClose(() => {
-          if (!cancelled) {
-            setPeer(null)
-          }
-        })
-        setPeer(instance)
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e)
-        toast.error(i18n.t('hook.peerError', { message: msg }))
-        if (!cancelled) {
-          setPeer(null)
-        }
+        retry()
       }
-    })()
-
+    }
+    void connect()
     return () => {
       cancelled = true
-      live?.close()
-      setPeer(null)
+      clearTimeout(timer)
+      session?.close()
     }
-  }, [
-    search,
-    addConnection,
-    removeConnection,
-    fileOfferRef,
-    chatMessageRef,
-    chatAckRef,
-    retryToken,
-  ])
+  }, [search, callback])
 
-  return peer
+  return { peer, users, retrying, error }
 }

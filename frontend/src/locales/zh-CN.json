@@ -14,6 +14,8 @@
     "switch": "语言"
   },
   "toast": {
+    "fileDeclined": "对方拒绝接收文件或未及时响应",
+    "transferFailed": "文件未确认送达，请重试",
     "chatPendingBlocksFile": "已有聊天请求待处理，无法接受文件",
     "fileAwaitingConfirm": "已有文件正在等待你的确认",
     "fileBlocksChat": "正在处理文件传输请求，无法接受聊天",
@@ -28,6 +30,8 @@
     "fileOverflow": "传输已中止：收到的字节数超过了声明的大小"
   },
   "peer": {
+    "retrying": "连接中断，正在自动重试…",
+    "waitDelivery": "等待对方确认或接收消息…",
     "pickFile": "请选择文件",
     "sendFailed": "发送失败：{{message}}",
     "with": "与 {{name}}",

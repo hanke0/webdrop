@@ -19,6 +19,8 @@ export type SignalLinkEvents = {
 export const SIGNAL_WELCOME_TIMEOUT_MS = 10_000
 const SIGNAL_PING_INTERVAL_MS = 2_000
 
+export class JoinRejected extends Error {}
+
 export function signalingClosedMessage(closeCode: number): string {
   return closeCode === SIGNAL_USERNAME_IN_USE_CODE
     ? 'This username is already in use in this room'
@@ -55,6 +57,7 @@ export class SignalLink {
   private events: Partial<SignalLinkEvents> = {}
   private closed = false
   private closeNotified = false
+  private lastPong = Date.now()
   private pingTimer: ReturnType<typeof setInterval> | null = null
 
   private constructor(ws: WebSocket, welcome: Welcome) {
@@ -121,6 +124,11 @@ export class SignalLink {
 
   private startPingLoop(): void {
     this.pingTimer = setInterval(() => {
+      if (Date.now() - this.lastPong > 12_000) {
+        this.close()
+        this.notifyClose()
+        return
+      }
       if (this.ws.readyState !== WebSocket.OPEN) {
         return
       }
@@ -130,6 +138,7 @@ export class SignalLink {
 
   private attachMessageLoop(): void {
     this.ws.onmessage = (ev) => {
+      if (this.closed) return
       let parsed: ServerMsg
       try {
         parsed = JSON.parse(ev.data as string) as ServerMsg
@@ -159,12 +168,15 @@ export class SignalLink {
           if (
             typeof parsed.from === 'string' &&
             parsed.body &&
-            typeof parsed.body === 'object'
+            typeof parsed.body === 'object' &&
+            typeof parsed.body.attemptId === 'string' &&
+            parsed.body.attemptId.length > 0
           ) {
             this.events.signal?.(parsed.from, parsed.body as SignalBody)
           }
           return
         case 'pong':
+          this.lastPong = Date.now()
           return
         default:
           return
@@ -210,7 +222,9 @@ async function waitForWelcome(ws: WebSocket): Promise<Welcome> {
       resolve(w)
     }
     const onClose = (ev: CloseEvent) => {
-      fail(new Error(signalingClosedMessage(ev.code)))
+      const message = signalingClosedMessage(ev.code)
+      fail(ev.code === 4000 || ev.code === SIGNAL_USERNAME_IN_USE_CODE
+        ? new JoinRejected(message) : new Error(message))
     }
     const onMessage = (ev: MessageEvent) => {
       let parsed: unknown

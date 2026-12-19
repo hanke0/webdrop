@@ -4,13 +4,17 @@ const LOW_WATER = MAX_BUFFERED / 2
 function waitForDrain(ch: RTCDataChannel): Promise<void> {
   return new Promise((resolve, reject) => {
     const onLow = () => {
+      clearTimeout(timer)
       ch.removeEventListener('close', onClose)
       resolve()
     }
     const onClose = () => {
+      clearTimeout(timer)
+      ch.removeEventListener('close', onClose)
       ch.removeEventListener('bufferedamountlow', onLow)
       reject(new Error('file channel closed'))
     }
+    const timer = setTimeout(onClose, 30_000)
     ch.addEventListener('bufferedamountlow', onLow, { once: true })
     ch.addEventListener('close', onClose, { once: true })
   })

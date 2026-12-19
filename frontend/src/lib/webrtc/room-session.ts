@@ -1,250 +1,143 @@
-import { resolvePeerId } from './connect-id'
-import { SignalLink } from './signaling-ws'
-import { PeerLink, type PeerLinkCallback } from './peer-link'
+import { Disconnected, newId, PeerLink, type PeerLinkCallback } from './peer-link'
 import type { SessionRuntime } from './session-runtime'
-import type { SessionOptions, SignalBody } from './types'
+import type { SignalLink } from './signaling-ws'
+import type { FileOfferMeta, FileSink, SignalBody } from './types'
+
+type RetryStatus = (retrying: boolean) => void
 
 export class RoomSession implements SessionRuntime {
-  id: string
-  err?: Error
-  closed?: boolean
-  private readonly inboundByPeer = new Map<string, PeerLink>()
-  private readonly signalHandlers = new Map<string, (body: SignalBody) => void>()
-  private readonly pcs = new Set<RTCPeerConnection>()
-  private readonly link: SignalLink
-  private readonly _room: string
-  private peers: Set<string>
-  private peersListeners = new Set<(peers: string[]) => void>()
-  private inboundCallback?: PeerLinkCallback
-  private onOpenCb?: (id: string) => void
-  private onCloseCb?: () => void
-  private onDisconnectCb?: () => void
-  private opened = false
+  readonly id: string
+  private link?: SignalLink
+  private readonly links = new Map<string, PeerLink>()
+  private readonly completed = new Set<string>()
+  private readonly paused = new Map<string, { sink: FileSink; timer: ReturnType<typeof setTimeout> }>()
+  private readonly interrupted = new WeakMap<File, { peer: string; transferId: string }>()
+  private peers = new Set<string>()
+  private closed = false
 
-  get ok() {
-    return !this.err && !this.closed
-  }
-
-  get room() {
-    return this._room
-  }
-
-  /** Snapshot of the other peers currently in the room (server-authoritative). */
-  get roomPeers(): string[] {
-    return [...this.peers]
-  }
-
-  private constructor(link: SignalLink) {
+  constructor(
+    link: SignalLink,
+    private readonly callback: PeerLinkCallback,
+    private readonly roster: (ids: string[]) => void,
+    private readonly disconnected: () => void
+  ) {
     this.id = link.peerId
+    this.attach(link)
+  }
+
+  attach(link: SignalLink) {
     this.link = link
-    this._room = link.room
-    this.peers = new Set(link.initialPeers.filter((p) => p !== link.peerId))
+    const update = (ids: string[]) => {
+      this.peers = new Set(ids.filter((id) => id !== this.id))
+      this.roster([...this.peers])
+    }
+    update(link.initialPeers)
+    link.on('peers', update)
+    link.on('peerJoin', (id) => update([...this.peers, id]))
+    link.on('peerLeave', (id) => {
+      this.peers.delete(id)
+      this.roster([...this.peers])
+    })
+    link.on('signal', (from, body) => {
+      if (this.closed || this.link !== link || from === this.id) return
+      const current = this.links.get(from)
+      if (body.type !== 'offer') return current?.signal(body)
+      // Simultaneous dials: only the smaller peer ID keeps its outbound offer.
+      if (current?.attemptId === body.attemptId ||
+        (current?.outbound && !current.opened && this.id < from)) return
+      current?.close()
+      this.links.set(from, new PeerLink(from, this, this.callback, body))
+    })
+    link.on('close', () => {
+      if (this.closed || this.link !== link) return
+      this.link = undefined
+      this.disconnected()
+    })
   }
 
-  static async create(
-    options: SessionOptions,
-    inboundCallback?: PeerLinkCallback
-  ): Promise<RoomSession> {
-    let link: SignalLink
+  refreshPeers() {
+    this.link?.requestPeers()
+  }
+
+  sendSignal(to: string, body: SignalBody) {
+    this.link?.sendSignal(to, body)
+  }
+
+  forget(link: PeerLink) {
+    if (this.links.get(link.id) === link) this.links.delete(link.id)
+  }
+
+  received(peer: string, key: string) {
+    return this.completed.has(`${peer}:${key}`)
+  }
+
+  remember(peer: string, key: string) {
+    this.completed.add(`${peer}:${key}`)
+    if (this.completed.size > 2048) this.completed.delete(this.completed.values().next().value!)
+  }
+
+  // Retain at most the last interrupted receive per peer, only in this room.
+  pauseFile(peer: string, sink: FileSink) {
+    if (this.closed || !sink.total || sink.total >= sink.size) return
+    clearTimeout(this.paused.get(peer)?.timer)
+    const timer = setTimeout(() => this.paused.delete(peer), 5 * 60_000)
+    this.paused.set(peer, { sink, timer })
+  }
+
+  takeFile(peer: string, meta: FileOfferMeta) {
+    const entry = this.paused.get(peer)
+    if (!entry || entry.sink.transferId !== meta.transferId) return
+    clearTimeout(entry.timer)
+    this.paused.delete(peer)
+    const { sink } = entry
+    if (sink.name === meta.name && sink.size === meta.size && sink.mime === meta.mime) return sink
+  }
+
+  private async deliver(id: string, send: (link: PeerLink) => Promise<void>, onRetry: RetryStatus) {
+    for (let attempt = 0; ; attempt++) {
+      if (this.closed) throw new Disconnected()
+      try {
+        let link = this.links.get(id)
+        if (!link) {
+          if (!this.link || !this.peers.has(id)) throw new Disconnected()
+          link = new PeerLink(id, this, this.callback)
+          this.links.set(id, link)
+        }
+        await link.ready()
+        if (attempt > 0) onRetry(false)
+        return await send(link)
+      } catch (error) {
+        if (!(error instanceof Disconnected) || this.closed || attempt >= 6) throw error
+        onRetry(true)
+        await new Promise((resolve) => setTimeout(resolve, Math.min(500 * 2 ** attempt, 5000)))
+      }
+    }
+  }
+
+  sendChat(id: string, text: string, messageId: string, onRetry: RetryStatus) {
+    return this.deliver(id, (link) => link.sendChatText(text, messageId), onRetry)
+  }
+
+  async sendFile(id: string, file: File, onRetry: RetryStatus) {
+    // Some mobile photo pickers expose the actual length only after reading.
+    if (!file.size) file = new File([await file.arrayBuffer()], file.name, { type: file.type })
+    if (!file.size) throw new Error('Empty file')
+    const previous = this.interrupted.get(file)
+    const transferId = previous?.peer === id ? previous.transferId : newId()
+    this.interrupted.delete(file)
     try {
-      link = await SignalLink.open({
-        user: options.user,
-        room: options.room ?? null,
-      })
-    } catch (e) {
-      const err = e instanceof Error ? e : new Error(String(e))
-      const sentinel = Object.create(RoomSession.prototype) as RoomSession
-      sentinel.err = err
-      sentinel.closed = true
-      sentinel.id = ''
-      return sentinel
-    }
-
-    const instance = new RoomSession(link)
-    instance.inboundCallback = inboundCallback
-    instance.wireLink()
-    instance.opened = true
-    instance.onOpenCb?.(instance.id)
-    return instance
-  }
-
-  private wireLink(): void {
-    this.link.on('signal', (from, body) => {
-      this.routeSignal(from, body)
-    })
-    this.link.on('peerJoin', (peerId) => {
-      if (peerId === this.id) {
-        return
-      }
-      if (!this.peers.has(peerId)) {
-        this.peers.add(peerId)
-        this.emitPeers()
-      }
-    })
-    this.link.on('peerLeave', (peerId) => {
-      if (this.peers.delete(peerId)) {
-        this.emitPeers()
-      }
-      const inbound = this.inboundByPeer.get(peerId)
-      if (inbound) {
-        inbound.close()
-      }
-    })
-    this.link.on('peers', (list) => {
-      this.peers = new Set(list.filter((p) => p !== this.id))
-      this.emitPeers()
-    })
-    this.link.on('close', () => {
-      if (this.closed) {
-        return
-      }
-      this.teardown(true)
-    })
-  }
-
-  private emitPeers(): void {
-    const snapshot = this.roomPeers
-    for (const cb of this.peersListeners) {
-      cb(snapshot)
+      await this.deliver(id, (link) => link.sendFileWithConsent(file, transferId), onRetry)
+    } catch (err) {
+      if (err instanceof Disconnected) this.interrupted.set(file, { peer: id, transferId })
+      throw err
     }
   }
 
-  private routeSignal(from: string, body: SignalBody) {
-    const handler = this.signalHandlers.get(from)
-    if (handler) {
-      handler(body)
-      return
-    }
-    if (body.type === 'offer') {
-      void this.acceptIncomingOffer(from, body.sdp)
-    }
-  }
-
-  sendSignal(to: string, body: SignalBody): void {
-    this.link.sendSignal(to, body)
-  }
-
-  registerSignalHandler(
-    remotePeerId: string,
-    fn: (body: SignalBody) => void
-  ): void {
-    this.signalHandlers.set(remotePeerId, fn)
-  }
-
-  unregisterSignalHandler(remotePeerId: string): void {
-    this.signalHandlers.delete(remotePeerId)
-  }
-
-  trackPc(pc: RTCPeerConnection): void {
-    this.pcs.add(pc)
-    pc.addEventListener('connectionstatechange', () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        this.pcs.delete(pc)
-      }
-    })
-  }
-
-  async acceptIncomingOffer(
-    from: string,
-    sdp: RTCSessionDescriptionInit,
-    cb = this.inboundCallback
-  ): Promise<void> {
-    if (!cb || this.closed) {
-      return
-    }
-
-    const prev = this.inboundByPeer.get(from)
-    if (prev) {
-      prev.close()
-    }
-
-    const conn = await PeerLink.acceptOffer(this, from, sdp, cb)
-    if (!conn) {
-      return
-    }
-
-    const prevDup = this.inboundByPeer.get(from)
-    if (prevDup && prevDup !== conn) {
-      prevDup.close()
-    }
-
-    this.inboundByPeer.set(from, conn)
-    conn.onFinally(() => {
-      if (this.inboundByPeer.get(from) === conn) {
-        this.inboundByPeer.delete(from)
-      }
-    })
-  }
-
-  private teardown(disconnected: boolean): void {
+  close() {
     this.closed = true
-    for (const c of this.inboundByPeer.values()) {
-      c.close()
-    }
-    this.inboundByPeer.clear()
-    this.signalHandlers.clear()
-    for (const pc of [...this.pcs]) {
-      pc.close()
-    }
-    this.pcs.clear()
-    if (disconnected) {
-      this.onDisconnectCb?.()
-    }
-    this.onCloseCb?.()
-  }
-
-  close(): void {
-    if (this.closed) {
-      return
-    }
-    this.teardown(false)
-    this.link.close()
-  }
-
-  onOpen(callback: (id: string) => void): void {
-    this.onOpenCb = callback
-    if (this.opened && !this.err) {
-      callback(this.id)
-    }
-  }
-
-  onDisconnect(callback: () => void): void {
-    this.onDisconnectCb = callback
-  }
-
-  onClose(callback: () => void): void {
-    this.onCloseCb = callback
-  }
-
-  onConnection(callback: PeerLinkCallback): void {
-    this.inboundCallback = callback
-  }
-
-  /** Subscribe to peer-roster changes; returns an unsubscribe. */
-  onPeers(callback: (peers: string[]) => void): () => void {
-    this.peersListeners.add(callback)
-    callback(this.roomPeers)
-    return () => {
-      this.peersListeners.delete(callback)
-    }
-  }
-
-  /** Ask the server to re-send the roster (and wait for it via `onPeers`). */
-  refreshPeers(): void {
-    this.link.requestPeers()
-  }
-
-  getPeerId(user: string): string {
-    return resolvePeerId(this.room, user)
-  }
-
-  isSelf(id: string): boolean {
-    return this.getPeerId(id) === this.id
-  }
-
-  /** Accepts either a full peer id (`ABC123-adj-noun`) or a bare `adj-noun`. */
-  connect(idOrName: string, callback: PeerLinkCallback): PeerLink {
-    const peerId = this.getPeerId(idOrName)
-    return new PeerLink(peerId, this, callback)
+    for (const entry of this.paused.values()) clearTimeout(entry.timer)
+    this.paused.clear()
+    for (const link of this.links.values()) link.close()
+    this.link?.close()
   }
 }

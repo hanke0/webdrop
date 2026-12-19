@@ -1,643 +1,325 @@
-import { getUserShowName } from '../room'
-import {
-  CTRL_LABEL,
-  FILE_CHUNK,
-  FILE_LABEL,
-  PROTOCOL_V,
-  rtcConfig,
-} from './constants'
+import { CTRL_LABEL, FILE_CHUNK, FILE_LABEL, PROTOCOL_V, rtcConfig } from './constants'
 import { sendBlobChunks } from './dc-send'
 import { IceCandidatePipeline } from './ice-pipeline'
-import { attachPcLogging, candidateType, webrtcLog } from './log'
-import {
-  clearPendingBooleanResponses,
-  type PendingBooleanResponse,
-} from './pending'
+import { attachPcLogging } from './log'
+import { clearPendingBooleanResponses, type PendingBooleanResponse } from './pending'
 import type { SessionRuntime } from './session-runtime'
-import type { CtrlMessage, FileOfferMeta, SignalBody } from './types'
+import type { CtrlMessage, FileOfferMeta, FileSink, SignalBody } from './types'
+
+export type Invitation = {
+  peerId: string
+  file?: FileOfferMeta
+  respond: (accepted: boolean) => void
+  signal: AbortSignal
+}
 
 export type PeerLinkCallback = {
-  open: (conn: PeerLink) => void
-  close: (conn: PeerLink) => void
-  error: (conn: PeerLink, err: Error) => void
-  fileOffer?: (
-    conn: PeerLink,
-    meta: FileOfferMeta,
-    respond: (accepted: boolean) => void
-  ) => void
-  /** Called when a file transfer completes successfully. UI should download `blob`. */
-  fileReceived?: (conn: PeerLink, name: string, blob: Blob) => void
-  /** Called when the sender exceeds the declared file size; connection is closed after. */
-  fileOverflow?: (conn: PeerLink) => void
-  chatMessage?: (
-    conn: PeerLink,
-    msg: { name: string; payload: string }
-  ) => void
-  /** Receiver-side acknowledgement: remote confirmed delivery of `messageId`. */
-  chatAck?: (conn: PeerLink, messageId: string) => void
+  invite: (offer: Invitation) => void
+  chatMessage: (peerId: string, text: string) => void
+  fileReceived: (name: string, blob: Blob) => void
+  fileOverflow: () => void
 }
 
-function waitForOpen(dc: RTCDataChannel): Promise<void> {
-  if (dc.readyState === 'open') {
-    return Promise.resolve()
-  }
-  return new Promise((resolve, reject) => {
-    const t = setTimeout(
-      () => reject(new Error('Data channel open timeout')),
-      60_000
-    )
-    dc.onopen = () => {
-      clearTimeout(t)
-      resolve()
-    }
-    dc.onerror = () => {
-      clearTimeout(t)
-      reject(new Error('Data channel error'))
-    }
-  })
-}
+export class Disconnected extends Error {}
+export class ConsentDenied extends Error {}
 
-function waitForInboundChannels(
-  pc: RTCPeerConnection
-): Promise<{ ctrl: RTCDataChannel; file: RTCDataChannel }> {
-  return new Promise((resolve, reject) => {
-    const parts: Partial<{ c: RTCDataChannel; f: RTCDataChannel }> = {}
-    const onDc = (ev: RTCDataChannelEvent) => {
-      const ch = ev.channel
-      if (ch.label === CTRL_LABEL) {
-        parts.c = ch
-      } else if (ch.label === FILE_LABEL) {
-        ch.binaryType = 'arraybuffer'
-        parts.f = ch
-      }
-      if (parts.c && parts.f) {
-        clearTimeout(t)
-        pc.removeEventListener('datachannel', onDc)
-        resolve({ ctrl: parts.c, file: parts.f })
-      }
-    }
-    const t = setTimeout(() => {
-      pc.removeEventListener('datachannel', onDc)
-      reject(new Error('datachannel timeout'))
-    }, 60_000)
-    pc.addEventListener('datachannel', onDc)
-  })
-}
+const CONSENT_MS = 60_000
+const ACK_MS = 15_000
 
-function decodeCtrl(ev: MessageEvent): CtrlMessage | null {
-  try {
-    const text =
-      typeof ev.data === 'string'
-        ? ev.data
-        : new TextDecoder().decode(ev.data as ArrayBuffer)
-    const msg = JSON.parse(text) as CtrlMessage
-    if (msg.v !== PROTOCOL_V) {
-      return null
-    }
-    return msg
-  } catch {
-    return null
-  }
-}
-
-async function exchangeSessionReady(
-  ctrl: RTCDataChannel,
-  selfPeerId: string,
-  remotePeerId: string
-): Promise<void> {
-  ctrl.send(
-    JSON.stringify({
-      v: PROTOCOL_V,
-      kind: 'session.ready',
-      peerId: selfPeerId,
-    })
-  )
-  await new Promise<void>((resolve, reject) => {
-    const onMsg = (ev: MessageEvent) => {
-      const msg = decodeCtrl(ev)
-      if (
-        msg &&
-        msg.kind === 'session.ready' &&
-        msg.peerId === remotePeerId
-      ) {
-        clearTimeout(t)
-        ctrl.removeEventListener('message', onMsg)
-        resolve()
-      }
-    }
-    const t = setTimeout(() => {
-      ctrl.removeEventListener('message', onMsg)
-      reject(new Error('session.ready timeout'))
-    }, 30_000)
-    ctrl.addEventListener('message', onMsg)
-  })
+// randomUUID is unavailable on non-HTTPS LAN origins.
+export function newId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    (n) => n.toString(16).padStart(2, '0')).join('')
 }
 
 export class PeerLink {
-  id: string
-  err?: Error
-  closed?: boolean
-  opened?: boolean
-  private ctrl: RTCDataChannel | null = null
-  private file: RTCDataChannel | null = null
-  private pc: RTCPeerConnection | null = null
-  private readonly session: SessionRuntime
-  private readonly callback: PeerLinkCallback
-  /** Set for inbound: WS routing id (same as remote peer id during offer). */
-  private readonly signalPeerId: string | null
-  private pendingOffers = new Map<string, PendingBooleanResponse>()
-  private fileSink: {
-    transferId: string
-    name: string
-    size: number
-    mime: string
-    received: Uint8Array[]
-    total: number
-  } | null = null
-  private finallyCb?: () => void
-  private readyPromise: Promise<void>
-  private readyResolve!: () => void
-  private readyReject!: (err: Error) => void
-  private readySettled = false
-
-  get ok() {
-    return !this.err && !this.closed
-  }
-
-  /** Resolves once data channels are open and session.ready has been exchanged. */
-  ready(): Promise<void> {
-    return this.readyPromise
-  }
-
-  onFinally(cb: () => void) {
-    this.finallyCb = cb
-  }
+  readonly attemptId: string
+  readonly outbound: boolean
+  private readonly pc = new RTCPeerConnection(rtcConfig)
+  private readonly ctrl = this.pc.createDataChannel(CTRL_LABEL, { negotiated: true, id: 0 })
+  private readonly file = this.pc.createDataChannel(FILE_LABEL, { negotiated: true, id: 1 })
+  private readonly ice: IceCandidatePipeline
+  private readonly pending = new Map<string, PendingBooleanResponse>()
+  private readonly readyPromise: Promise<boolean>
+  private disconnectedTimer?: ReturnType<typeof setTimeout>
+  private receiveTimer?: ReturnType<typeof setTimeout>
+  private invitation?: AbortController
+  private canReceiveChat = false
+  private canSendChat = false
+  private chatConsent?: Promise<boolean>
+  private sink?: FileSink
+  private sendOffset = 0
+  private sendingFile?: string
+  private delivered = false
+  private remoteReady = false
+  private localReady = false
+  opened = false
+  closed = false
 
   constructor(
-    remotePeerId: string,
-    session: SessionRuntime,
-    callback: PeerLinkCallback,
-    existing?: {
-      pc: RTCPeerConnection
-      ctrl: RTCDataChannel
-      file: RTCDataChannel
-      signalPeerId: string
-    }
+    readonly id: string,
+    private readonly session: SessionRuntime,
+    private readonly callback: PeerLinkCallback,
+    offer?: SignalBody & { type: 'offer' }
   ) {
-    this.id = remotePeerId
-    this.session = session
-    this.callback = callback
-    this.readyPromise = new Promise((resolve, reject) => {
-      this.readyResolve = resolve
-      this.readyReject = reject
-    })
-    if (existing) {
-      this.pc = existing.pc
-      this.ctrl = existing.ctrl
-      this.file = existing.file
-      this.signalPeerId = existing.signalPeerId
-      this.bindFileReceive()
-      this.bindCtrlApp()
-      this.opened = true
-      this.settleReady(null)
-      this.callback.open(this)
-    } else {
-      this.signalPeerId = null
-      void this.openOutbound()
-    }
-  }
-
-  private settleReady(err: Error | null): void {
-    if (this.readySettled) {
-      return
-    }
-    this.readySettled = true
-    if (err) {
-      this.readyReject(err)
-    } else {
-      this.readyResolve()
-    }
-  }
-
-  static async acceptOffer(
-    session: SessionRuntime,
-    signalPeerId: string,
-    offerSdp: RTCSessionDescriptionInit,
-    cb: PeerLinkCallback
-  ): Promise<PeerLink | null> {
-    const tag = `in ${signalPeerId}`
-    const pc = new RTCPeerConnection(rtcConfig)
-    let supersededByOffer = false
-    session.trackPc(pc)
-    attachPcLogging(pc, tag)
-
-    const icePipe = new IceCandidatePipeline(pc, tag)
-    const channelsPromise = waitForInboundChannels(pc)
-
-    session.registerSignalHandler(signalPeerId, (body: SignalBody) => {
-      void (async () => {
-        if (body.type === 'ice') {
-          icePipe.onSignalIce(body.candidate)
-          return
+    this.outbound = !offer
+    this.attemptId = offer?.attemptId ?? newId()
+    this.ice = new IceCandidatePipeline(this.pc, id)
+    attachPcLogging(this.pc, id)
+    this.file.binaryType = 'arraybuffer'
+    this.readyPromise = this.wait('ready', 12_000)
+    // Inbound negotiations do not necessarily have a local waiter.
+    void this.readyPromise.catch(() => {})
+    for (const channel of [this.ctrl, this.file]) {
+      channel.onclose = channel.onerror = () => this.close()
+      channel.onopen = () => {
+        if (this.ctrl.readyState === 'open' && this.file.readyState === 'open' && !this.localReady) {
+          this.localReady = true
+          this.send({ v: PROTOCOL_V, kind: 'session.ready', peerId: session.id })
+          this.checkReady()
         }
-        if (body.type === 'offer') {
-          supersededByOffer = true
-          webrtcLog(tag, 'replacement offer received; restarting inbound negotiation')
-          session.unregisterSignalHandler(signalPeerId)
-          pc.close()
-          await session.acceptIncomingOffer(signalPeerId, body.sdp, cb)
-        }
-      })()
-    })
-
-    pc.onicecandidate = (ev) => {
-      if (ev.candidate) {
-        webrtcLog(tag, 'local ice (typ)', candidateType(ev.candidate))
-        session.sendSignal(signalPeerId, {
-          type: 'ice',
-          candidate: ev.candidate.toJSON(),
-        })
-      } else {
-        webrtcLog(tag, 'local ice gathering complete')
       }
     }
-
-    try {
-      webrtcLog(tag, 'applying remote offer')
-      await pc.setRemoteDescription(new RTCSessionDescription(offerSdp))
-      await icePipe.flushEarly()
-
-      const answer = await pc.createAnswer()
-      await pc.setLocalDescription(answer)
-      webrtcLog(tag, 'answer created; sending')
-      session.sendSignal(signalPeerId, {
-        type: 'answer',
-        sdp: pc.localDescription!,
-      })
-
-      /*
-       * Chrome/WHATWG: the `datachannel` event on the answerer fires *after*
-       * setLocalDescription(answer), so we can only retrieve the channel
-       * objects now.
-       */
-      const { ctrl, file } = await channelsPromise
-      webrtcLog(tag, 'inbound data channels received')
-
-      await Promise.all([waitForOpen(ctrl), waitForOpen(file)])
-      webrtcLog(tag, 'data channels open')
-      await exchangeSessionReady(ctrl, session.id, signalPeerId)
-      webrtcLog(tag, 'session.ready exchanged')
-
-      return new PeerLink(signalPeerId, session, cb, {
-        pc,
-        ctrl,
-        file,
-        signalPeerId,
-      })
-    } catch (e) {
-      if (!supersededByOffer) {
-        console.warn(`[webrtc ${tag}] acceptOffer failed:`, e)
-      }
-      session.unregisterSignalHandler(signalPeerId)
-      pc.close()
-      return null
-    }
-  }
-
-  private async openOutbound(): Promise<void> {
-    const remotePeerId = this.id
-    const tag = `out ${remotePeerId}`
-    let supersededByOffer = false
-
-    const pc = new RTCPeerConnection(rtcConfig)
-    this.pc = pc
-    this.session.trackPc(pc)
-    attachPcLogging(pc, tag)
-
-    const dcCtrl = pc.createDataChannel(CTRL_LABEL, { ordered: true })
-    const dcFile = pc.createDataChannel(FILE_LABEL, { ordered: true })
-    dcFile.binaryType = 'arraybuffer'
-    this.ctrl = dcCtrl
-    this.file = dcFile
-
-    const icePipe = new IceCandidatePipeline(pc, tag)
-
-    this.session.registerSignalHandler(remotePeerId, (body: SignalBody) => {
-      void (async () => {
-        if (body.type === 'answer') {
-          try {
-            webrtcLog(tag, 'answer received; applying')
-            await pc.setRemoteDescription(new RTCSessionDescription(body.sdp))
-            await icePipe.flushEarly()
-          } catch (e) {
-            console.warn(`[webrtc ${tag}] setRemoteDescription answer:`, e)
-          }
-        } else if (body.type === 'ice') {
-          icePipe.onSignalIce(body.candidate)
-        } else if (body.type === 'offer') {
-          supersededByOffer = true
-          webrtcLog(tag, 'offer received while dialing; switching to inbound negotiation')
-          this.close()
-          await this.session.acceptIncomingOffer(remotePeerId, body.sdp, this.callback)
-        }
-      })()
-    })
-
-    pc.onicecandidate = (ev) => {
-      if (ev.candidate) {
-        webrtcLog(tag, 'local ice (typ)', candidateType(ev.candidate))
-        this.session.sendSignal(remotePeerId, {
-          type: 'ice',
-          candidate: ev.candidate.toJSON(),
-        })
-      } else {
-        webrtcLog(tag, 'local ice gathering complete')
-      }
-    }
-
-    try {
-      const offer = await pc.createOffer()
-      await pc.setLocalDescription(offer)
-      webrtcLog(tag, 'offer created; sending')
-      this.session.sendSignal(remotePeerId, {
-        type: 'offer',
-        sdp: pc.localDescription!,
-      })
-
-      await Promise.all([waitForOpen(dcCtrl), waitForOpen(dcFile)])
-      webrtcLog(tag, 'data channels open')
-      await exchangeSessionReady(dcCtrl, this.session.id, remotePeerId)
-      webrtcLog(tag, 'session.ready exchanged')
-
-      this.bindFileReceive()
-      this.bindCtrlApp()
-
-      this.opened = true
-      this.settleReady(null)
-      this.callback.open(this)
-    } catch (e) {
-      if (supersededByOffer) {
-        return
-      }
-      this.session.unregisterSignalHandler(remotePeerId)
-      const err = e instanceof Error ? e : new Error(String(e))
-      this.err = err
-      this.closed = true
-      pc.close()
-      this.settleReady(err)
-      this.callback.error(this, err)
-    }
-  }
-
-  private bindFileReceive(): void {
-    const ch = this.file
-    if (!ch) {
-      return
-    }
-    ch.onmessage = (ev) => {
-      const sink = this.fileSink
-      if (!sink) {
-        return
-      }
-      const chunk = new Uint8Array(ev.data as ArrayBuffer)
-      if (sink.total + chunk.byteLength > sink.size) {
-        /* Sender exceeded declared size: abort transfer and drop the connection. */
-        this.fileSink = null
-        this.callback.fileOverflow?.(this)
+    this.ctrl.onmessage = (ev) => {
+      if (this.closed) return
+      try {
+        const msg = JSON.parse(ev.data) as CtrlMessage
+        if (msg.v === PROTOCOL_V) this.handleCtrl(msg)
+      } catch {
         this.close()
-        return
-      }
-      sink.received.push(chunk)
-      sink.total += chunk.byteLength
-      if (sink.total >= sink.size) {
-        const blob = new Blob(sink.received as BlobPart[], { type: sink.mime })
-        this.fileSink = null
-        this.callback.fileReceived?.(this, sink.name, blob)
       }
     }
+    this.file.onmessage = (ev) => this.receiveChunk(ev.data)
+    this.pc.onconnectionstatechange = () => {
+      clearTimeout(this.disconnectedTimer)
+      const state = this.pc.connectionState
+      if (state === 'failed' || state === 'closed') this.close()
+      if (state === 'disconnected') this.disconnectedTimer = setTimeout(() => this.close(), 4000)
+    }
+    this.pc.onicecandidate = ({ candidate }) => {
+      if (candidate && !this.closed) {
+        session.sendSignal(id, { type: 'ice', attemptId: this.attemptId, candidate: candidate.toJSON() })
+      }
+    }
+    void this.negotiate(offer).catch(() => this.close())
   }
 
-  private bindCtrlApp(): void {
-    const ch = this.ctrl
-    if (!ch) {
-      return
-    }
-    ch.addEventListener('message', (ev) => {
-      void this.handleCtrl(ev)
-    })
-  }
-
-  private async handleCtrl(ev: MessageEvent): Promise<void> {
-    const msg = decodeCtrl(ev)
-    if (!msg) {
-      return
-    }
-    if (msg.kind === 'session.ready') {
-      return
-    }
-    if (msg.kind === 'chat') {
-      const name =
-        msg.fromName?.trim() || getUserShowName(this.id)
-      const text = msg.text?.trim()
-      if (text) {
-        this.callback.chatMessage?.(this, { name, payload: text })
-      }
-      if (msg.messageId) {
-        void this.sendCtrl({
-          v: PROTOCOL_V,
-          kind: 'chat.ack',
-          messageId: msg.messageId,
-        })
-      }
-      return
-    }
-    if (msg.kind === 'chat.ack') {
-      if (msg.messageId) {
-        this.callback.chatAck?.(this, msg.messageId)
-      }
-      return
-    }
-    if (msg.kind === 'file.answer') {
-      const p = this.pendingOffers.get(msg.transferId)
-      if (p) {
-        clearTimeout(p.timer)
-        this.pendingOffers.delete(msg.transferId)
-        p.resolve(msg.accept)
-      }
-      return
-    }
-    if (msg.kind === 'file.offer') {
-      if (msg.size <= 0 || !Number.isFinite(msg.size)) {
-        void this.sendCtrl({
-          v: PROTOCOL_V,
-          kind: 'file.answer',
-          transferId: msg.transferId,
-          accept: false,
-        })
-        return
-      }
-      const meta: FileOfferMeta = {
-        transferId: msg.transferId,
-        name: msg.name,
-        size: msg.size,
-        mime: msg.mime,
-      }
-      const respond = (accepted: boolean) => {
-        void this.sendCtrl({
-          v: PROTOCOL_V,
-          kind: 'file.answer',
-          transferId: msg.transferId,
-          accept: accepted,
-        })
-        if (accepted) {
-          this.fileSink = {
-            transferId: msg.transferId,
-            name: msg.name,
-            size: msg.size,
-            mime: msg.mime,
-            received: [],
-            total: 0,
-          }
-        }
-      }
-      if (this.callback.fileOffer) {
-        this.callback.fileOffer(this, meta, respond)
-      } else {
-        respond(false)
-      }
-      return
-    }
-    if (msg.kind === 'file.done') {
-      /* reserved for sender completion; receiver may already have full bytes */
-      return
-    }
-  }
-
-  private chCtrlOpen(): boolean {
-    return this.ctrl !== null && this.ctrl.readyState === 'open'
-  }
-
-  private chFileOpen(): boolean {
-    return this.file !== null && this.file.readyState === 'open'
-  }
-
-  private async sendCtrl(msg: CtrlMessage): Promise<void> {
-    const ch = this.ctrl
-    if (!ch || !this.chCtrlOpen()) {
-      throw new Error('Control channel not open')
-    }
-    ch.send(JSON.stringify(msg))
-  }
-
-  /** Returns the `messageId` so the UI can track delivery via `chat.ack`. */
-  sendChatText(body: string, onError?: (messageId: string) => void): string | null {
-    const t = body.trim()
-    if (!t) {
-      return null
-    }
-    const fromName = getUserShowName(this.session.id)
-    const messageId = crypto.randomUUID()
-    this.sendCtrl({
-      v: PROTOCOL_V,
-      kind: 'chat',
-      messageId,
-      text: t,
-      fromName,
-    }).catch(() => onError?.(messageId))
-    return messageId
-  }
-
-  async sendFileWithConsent(file: File, timeoutMs = 300_000): Promise<void> {
-    if (!this.chCtrlOpen() || !this.chFileOpen()) {
-      throw new Error('connection not open')
-    }
-    /* Mobile Safari often reports `size: 0` for Photos picks; the receiver rejects
-     * non-positive sizes. Reading materializes real byte length for the offer. */
-    if (file.size === 0) {
-      const buf = await file.arrayBuffer()
-      file = new File([buf], file.name, {
-        type: file.type || 'application/octet-stream',
+  private async negotiate(offer?: SignalBody & { type: 'offer' }) {
+    if (offer) await this.applyRemote(offer.sdp)
+    await this.pc.setLocalDescription()
+    if (!this.closed) {
+      this.session.sendSignal(this.id, {
+        type: offer ? 'answer' : 'offer', attemptId: this.attemptId, sdp: this.pc.localDescription!,
       })
     }
-    const fch = this.file!
-    const transferId = crypto.randomUUID()
-    const accepted = await new Promise<boolean>((resolve, reject) => {
+  }
+
+  private async applyRemote(sdp: RTCSessionDescriptionInit) {
+    await this.pc.setRemoteDescription(sdp)
+    await this.ice.flushEarly()
+  }
+
+  signal(body: SignalBody) {
+    if (body.attemptId !== this.attemptId || this.closed) return
+    if (body.type === 'ice') this.ice.onSignalIce(body.candidate)
+    if (body.type === 'answer' && this.outbound) {
+      void this.applyRemote(body.sdp).catch(() => this.close())
+    }
+  }
+
+  private checkReady() {
+    if (!this.closed && this.localReady && this.remoteReady) {
+      this.opened = true
+      this.finish('ready', true)
+    }
+  }
+
+  async ready() {
+    await this.readyPromise
+    if (this.closed) throw new Disconnected()
+  }
+
+  private wait(key: string, ms: number, consent = false): Promise<boolean> {
+    if (this.closed) return Promise.reject(new Disconnected())
+    return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        const p = this.pendingOffers.get(transferId)
-        if (p) {
-          clearTimeout(p.timer)
-          this.pendingOffers.delete(transferId)
-          p.promiseReject(new Error('Timed out waiting for receiver'))
-        }
-      }, timeoutMs)
-      this.pendingOffers.set(transferId, {
-        resolve,
-        promiseReject: reject,
-        timer,
-      })
-      this.sendCtrl({
-        v: PROTOCOL_V,
-        kind: 'file.offer',
-        transferId,
-        name: file.name,
-        size: file.size,
-        mime: file.type || 'application/octet-stream',
-      }).catch((err) => {
-        const p = this.pendingOffers.get(transferId)
-        if (p) {
-          clearTimeout(p.timer)
-          this.pendingOffers.delete(transferId)
-          p.promiseReject(err)
-        }
-      })
+        if (consent) this.finish(key, false)
+        // Never reuse a channel after an ambiguous timeout (especially raw file bytes).
+        this.close()
+      }, ms)
+      this.pending.set(key, { timer, resolve, promiseReject: reject })
     })
-    if (!accepted) {
-      throw new Error('Receiver declined the transfer')
+  }
+
+  private finish(key: string, value: boolean) {
+    const pending = this.pending.get(key)
+    if (!pending) return
+    clearTimeout(pending.timer)
+    this.pending.delete(key)
+    pending.resolve(value)
+  }
+
+  private send(msg: CtrlMessage) {
+    try {
+      this.ctrl.send(JSON.stringify(msg))
+    } catch {
+      this.close()
     }
-    await sendBlobChunks(fch, file, FILE_CHUNK)
-    await this.sendCtrl({
-      v: PROTOCOL_V,
-      kind: 'file.done',
-      transferId,
-    })
+  }
+
+  private ask(file: FileOfferMeta | undefined, answer: (ok: boolean) => void) {
+    if (this.invitation) return answer(false)
+    const controller = new AbortController()
+    this.invitation = controller
+    const respond = (ok: boolean) => {
+      if (controller.signal.aborted) return
+      this.invitation = undefined
+      controller.abort()
+      answer(ok)
+    }
+    const timer = setTimeout(() => respond(false), CONSENT_MS)
+    controller.signal.addEventListener('abort', () => clearTimeout(timer), { once: true })
+    this.callback.invite({ peerId: this.id, file, respond, signal: controller.signal })
+  }
+
+  private handleCtrl(msg: CtrlMessage) {
+    if (msg.kind === 'session.ready') {
+      if (msg.peerId !== this.id) return this.close()
+      this.remoteReady = true
+      return this.checkReady()
+    }
+    if (!this.opened) return
+    switch (msg.kind) {
+      case 'chat.offer': {
+        const answer = (accept: boolean) => {
+          if (accept) this.canReceiveChat = true
+          this.send({ v: PROTOCOL_V, kind: 'chat.answer', requestId: msg.requestId, accept })
+        }
+        if (this.canReceiveChat) return answer(true)
+        return this.ask(undefined, answer)
+      }
+      case 'chat.answer':
+        return this.finish(`invite:${msg.requestId}`, msg.accept === true)
+      case 'chat': {
+        if (!this.canReceiveChat || typeof msg.text !== 'string' || !msg.text.trim()) return
+        const key = `chat:${msg.messageId}`
+        if (!this.session.received(this.id, key)) {
+          this.callback.chatMessage(this.id, msg.text)
+          this.session.remember(this.id, key)
+        }
+        return this.send({ v: PROTOCOL_V, kind: 'chat.ack', messageId: msg.messageId })
+      }
+      case 'chat.ack':
+        return this.finish(`chat:${msg.messageId}`, true)
+      case 'file.offer': {
+        const { transferId, name, size, mime } = msg
+        if (this.session.received(this.id, `file:${transferId}`)) {
+          return this.send({ v: PROTOCOL_V, kind: 'file.done', transferId })
+        }
+        const meta = { transferId, name, size, mime }
+        const answer = (accept: boolean) => {
+          const partial = this.session.takeFile(this.id, meta)
+          if (accept) {
+            this.sink = partial ?? { ...meta, parts: [], total: 0 }
+            this.watchFileProgress()
+          }
+          const offset = accept && partial ? partial.total : 0
+          this.send({ v: PROTOCOL_V, kind: 'file.answer', transferId, accept, offset })
+        }
+        if (this.sink || !Number.isSafeInteger(size) || size <= 0 ||
+          typeof name !== 'string' || typeof mime !== 'string') return answer(false)
+        return this.ask(meta, answer)
+      }
+      case 'file.answer':
+        if (!this.pending.has(`offer:${msg.transferId}`)) return
+        this.sendOffset = msg.offset
+        return this.finish(`offer:${msg.transferId}`, msg.accept === true)
+      case 'file.done':
+        if (msg.transferId !== this.sendingFile) return
+        this.delivered = true
+        this.finish(`done:${msg.transferId}`, true)
+        return this.finish(`offer:${msg.transferId}`, true)
+    }
+  }
+
+  private watchFileProgress() {
+    clearTimeout(this.receiveTimer)
+    this.receiveTimer = setTimeout(() => this.close(), 60_000)
+  }
+
+  private receiveChunk(data: unknown) {
+    const sink = this.sink
+    if (!sink || !(data instanceof ArrayBuffer) || !data.byteLength) return this.close()
+    sink.total += data.byteLength
+    if (sink.total > sink.size) {
+      this.callback.fileOverflow()
+      return this.close()
+    }
+    sink.parts.push(data)
+    if (sink.total !== sink.size) return this.watchFileProgress()
+    clearTimeout(this.receiveTimer)
+    this.sink = undefined
+    this.callback.fileReceived(sink.name, new Blob(sink.parts, { type: sink.mime }))
+    this.session.remember(this.id, `file:${sink.transferId}`)
+    this.send({ v: PROTOCOL_V, kind: 'file.done', transferId: sink.transferId })
+  }
+
+  async sendChatText(text: string, messageId: string) {
+    if (!this.canSendChat) {
+      if (!this.chatConsent) {
+        const requestId = newId()
+        this.chatConsent = this.wait(`invite:${requestId}`, CONSENT_MS, true)
+        this.send({ v: PROTOCOL_V, kind: 'chat.offer', requestId })
+      }
+      this.canSendChat = await this.chatConsent
+      this.chatConsent = undefined
+      if (!this.canSendChat) throw new ConsentDenied()
+    }
+    const ack = this.wait(`chat:${messageId}`, ACK_MS)
+    this.send({ v: PROTOCOL_V, kind: 'chat', messageId, text })
+    await ack
+  }
+
+  async sendFileWithConsent(file: File, transferId: string) {
+    if (this.sendingFile) throw new Error('File transfer already in progress')
+    this.sendingFile = transferId
+    this.delivered = false
+    try {
+      const response = this.wait(`offer:${transferId}`, CONSENT_MS, true)
+      this.send({
+        v: PROTOCOL_V, kind: 'file.offer', transferId, name: file.name,
+        size: file.size, mime: file.type || 'application/octet-stream',
+      })
+      if (!await response) throw new ConsentDenied()
+      if (this.delivered) return
+      const chunkSize = Math.min(FILE_CHUNK, this.pc.sctp?.maxMessageSize || FILE_CHUNK)
+      if (!Number.isSafeInteger(this.sendOffset) || this.sendOffset < 0 || this.sendOffset >= file.size) {
+        throw new Error('Invalid file resume offset')
+      }
+      await sendBlobChunks(this.file, file.slice(this.sendOffset), chunkSize)
+      if (!this.delivered) await this.wait(`done:${transferId}`, 60_000)
+    } catch (error) {
+      if (error instanceof ConsentDenied) throw error
+      this.close()
+      throw new Disconnected()
+    } finally {
+      this.sendingFile = undefined
+    }
   }
 
   close() {
-    if (this.closed) {
-      return
-    }
-    this.settleReady(new Error('Connection closed'))
-    clearPendingBooleanResponses(
-      this.pendingOffers,
-      new Error('Connection closed')
-    )
-    if (this.signalPeerId !== null) {
-      this.session.unregisterSignalHandler(this.signalPeerId)
-    } else {
-      this.session.unregisterSignalHandler(this.id)
-    }
-    this.fileSink = null
-    try {
-      this.ctrl?.close()
-    } catch {
-      /* ignore */
-    }
-    this.ctrl = null
-    try {
-      this.file?.close()
-    } catch {
-      /* ignore */
-    }
-    this.file = null
-    try {
-      this.pc?.close()
-    } catch {
-      /* ignore */
-    }
-    this.pc = null
+    if (this.closed) return
     this.closed = true
     this.opened = false
-    this.callback.close(this)
-    this.finallyCb?.()
+    clearTimeout(this.disconnectedTimer)
+    clearTimeout(this.receiveTimer)
+    this.invitation?.abort()
+    if (this.sink) this.session.pauseFile(this.id, this.sink)
+    this.sink = undefined
+    clearPendingBooleanResponses(this.pending, new Disconnected())
+    this.session.forget(this)
+    this.ctrl.close()
+    this.file.close()
+    this.pc.close()
   }
 }
